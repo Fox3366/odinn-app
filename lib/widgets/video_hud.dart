@@ -47,7 +47,7 @@ class VideoHud extends StatelessWidget {
         Center(
           child: AnimatedBuilder(
             animation: radarAngle,
-            builder: (_, __) => CustomPaint(
+            builder: (_, _) => CustomPaint(
               size: Size(
                 fullscreen ? size.width * 0.7 : 180,
                 fullscreen ? size.width * 0.7 : 180,

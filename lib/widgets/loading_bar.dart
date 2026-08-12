@@ -27,7 +27,7 @@ class _LoadingBarState extends State<LoadingBar> with SingleTickerProviderStateM
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: _fill,
-      builder: (_, __) => SizedBox(
+      builder: (_, _) => SizedBox(
         width: 190,
         child: Column(children: [
           Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [

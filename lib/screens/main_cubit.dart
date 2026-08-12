@@ -8,7 +8,6 @@ import 'main_state.dart';
 import '../core/app_colors.dart';
 import '../models/follow_state.dart';
 import '../models/flight_settings.dart';
-import '../models/command_result.dart';
 import '../services/mavlink_service.dart';
 import '../services/follow_service.dart';
 import '../services/location_service.dart';
@@ -33,6 +32,8 @@ class MainCubit extends Cubit<MainState> {
   StreamSubscription? _videoConnSub;
   StreamSubscription? _telemetrySub;
   StreamSubscription? _flightTimerSub;
+  StreamSubscription? _mavErrorSub;
+  StreamSubscription? _followWarnSub;
 
   MainCubit() : super(const MainState()) {
     _init();
@@ -41,7 +42,7 @@ class MainCubit extends Cubit<MainState> {
   Future<void> _init() async {
     await _loadSettings();
     await _initSystem();
-    _initVideo();
+    await _initVideo();
     _initTelemetry();
   }
 
@@ -55,6 +56,13 @@ class MainCubit extends Cubit<MainState> {
   }
 
   Future<void> _initSystem() async {
+    // UDP soketi acilamadiysa uygulama sessizce "baglanti yok" gorunur;
+    // sebebi kullaniciya soyle.
+    final sockErr = _mavlink.socketError;
+    if (sockErr != null) {
+      emitMessage(sockErr, Icons.wifi_off, AppColors.red);
+    }
+
     await _location.requestPermissions(
       onWarning: (msg) => emitMessage(msg, Icons.warning_amber, Colors.orange),
     );
@@ -94,13 +102,29 @@ class MainCubit extends Cubit<MainState> {
       }
       emitMessage('${r.label}: ${r.resultText}', icon, color);
     });
+
+    // Komut gonderilmeden yerel olarak reddedildiyse (araç tanınmadı, soket
+    // kapalı, irtifa referansı yok) ACK hiç gelmez; kilidi burada acmazsak
+    // "onceki komutun yaniti bekleniyor" durumu kalici olur.
+    _mavErrorSub = _mavlink.errorStream.listen((msg) {
+      emit(state.copyWith(isCommandPending: false));
+      emitMessage(msg, Icons.error_outline, AppColors.red);
+    });
+
+    _followWarnSub = _follow.warningStream.listen((msg) {
+      HapticFeedback.heavyImpact();
+      emitMessage(msg, Icons.warning_amber, AppColors.amber);
+    });
   }
 
-  void _initVideo() {
+  Future<void> _initVideo() async {
     _video.setTarget(state.ip);
-    _video.start();
+    final ok = await _video.start();
+    if (!ok) {
+      emitMessage(_video.lastError ?? 'Video soketi acilamadi', Icons.videocam_off, AppColors.red);
+    }
     _videoSub = _video.frameStream.listen((f) {
-      emit(state.copyWith(currentFrame: f));
+      emit(state.copyWith(currentFrame: f, videoFrameSeq: state.videoFrameSeq + 1));
     });
     _videoConnSub = _video.connectionStream.listen((v) {
       emit(state.copyWith(videoConnected: v));
@@ -275,10 +299,15 @@ class MainCubit extends Cubit<MainState> {
     _videoConnSub?.cancel();
     _telemetrySub?.cancel();
     _flightTimerSub?.cancel();
-    
+    _mavErrorSub?.cancel();
+    _followWarnSub?.cancel();
+
     _location.stop();
+    // VideoService bu cubit'e ait, kapatilabilir.
     _video.dispose();
-    _telemetry.dispose();
+    // TelemetryService bir singleton: dispose edilirse stream'i kalici olarak
+    // kapanir ve ekran yeniden acildiginda telemetri bir daha akmaz.
+    _telemetry.stop();
     _flightTimer.dispose();
     
     return super.close();

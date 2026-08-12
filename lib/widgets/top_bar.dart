@@ -31,7 +31,7 @@ class TopBar extends StatelessWidget {
         const Spacer(),
         AnimatedBuilder(
           animation: pulse,
-          builder: (_, __) => Container(
+          builder: (_, _) => Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             decoration: BoxDecoration(
               color: statusColor.withValues(alpha: 0.08),

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
@@ -32,10 +33,14 @@ class _MissionMapWidgetState extends State<MissionMapWidget> {
   bool _isAutoCenter = true;
   bool _hasInitialFix = false;
 
+  /// Abonelik saklanmazsa ekran kapandiktan sonra da canli kalir ve State
+  /// nesnesini bellekte tutar (TelemetryService bir singleton).
+  StreamSubscription? _telemetrySub;
+
   @override
   void initState() {
     super.initState();
-    _telemetry.telemetryStream.listen((data) {
+    _telemetrySub = _telemetry.telemetryStream.listen((data) {
       if (mounted) {
         setState(() {
           if (_mavlink.droneLat != 0.0 && _mavlink.droneLon != 0.0) {
@@ -53,10 +58,16 @@ class _MissionMapWidgetState extends State<MissionMapWidget> {
               }
             }
           }
-          _droneHeading = data.heading.toDouble();
+          _droneHeading = data.heading;
         });
       }
     });
+  }
+
+  @override
+  void dispose() {
+    _telemetrySub?.cancel();
+    super.dispose();
   }
 
   void _recenter() {

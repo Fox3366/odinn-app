@@ -1,9 +1,9 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:dart_mavlink/mavlink.dart';
 import 'package:dart_mavlink/dialects/common.dart';
 
+import '../core/geo_utils.dart';
 import '../models/drone_telemetry.dart';
 import 'mavlink_service.dart';
 
@@ -159,7 +159,7 @@ class TelemetryService {
 
     final dist = (_gcsLat != 0.0 && _gcsLon != 0.0 &&
                   _mavlink.droneLat != 0.0 && _mavlink.droneLon != 0.0)
-        ? _haversine(_gcsLat, _gcsLon, _mavlink.droneLat, _mavlink.droneLon)
+        ? haversineMeters(_gcsLat, _gcsLon, _mavlink.droneLat, _mavlink.droneLon)
         : 0.0;
 
     _ctrl.add(DroneTelemetry(
@@ -176,11 +176,12 @@ class TelemetryService {
       flightMode:     _px4ModeName(_customMode),
       heading:        _heading,
       isArmed:        _isArmed,
+      vtolState:      _mavlink.vtolState,
     ));
   }
 
   /// PX4 custom_mode → insan-okunur mod adı.
-  /// custom_mode: alt 8 bit = sub_mode, sonraki 8 bit = main_mode
+  /// PX4 custom_mode yerlesimi: bit 16-23 = main_mode, bit 24-31 = sub_mode.
   String _px4ModeName(int customMode) {
     final mainMode = (customMode >> 16) & 0xFF;
     final subMode  = (customMode >> 24) & 0xFF;
@@ -208,21 +209,20 @@ class TelemetryService {
     }
   }
 
-  double _haversine(double lat1, double lon1, double lat2, double lon2) {
-    const r = 6371000.0;
-    final dLat = (lat2 - lat1) * math.pi / 180;
-    final dLon = (lon2 - lon1) * math.pi / 180;
-    final a = math.sin(dLat / 2) * math.sin(dLat / 2) +
-        math.cos(lat1 * math.pi / 180) *
-            math.cos(lat2 * math.pi / 180) *
-            math.sin(dLon / 2) *
-            math.sin(dLon / 2);
-    return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a));
+  /// Dinlemeyi durdurur ama stream'i kapatmaz.
+  ///
+  /// TelemetryService bir singleton; [dispose] cagrilirsa broadcast controller
+  /// kalici olarak kapanir ve uygulama yeniden ayni ekrani acsa bile telemetri
+  /// bir daha akmaz. Ekran yasam dongusunde bunun yerine [stop] kullanilir.
+  void stop() {
+    _frameSub?.cancel();
+    _frameSub = null;
+    _emitTimer?.cancel();
+    _emitTimer = null;
   }
 
   void dispose() {
-    _frameSub?.cancel();
-    _emitTimer?.cancel();
+    stop();
     _ctrl.close();
   }
 }

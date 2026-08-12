@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
 import 'package:dart_mavlink/mavlink.dart';
@@ -34,6 +33,12 @@ class MavlinkService {
   double droneLon = 0.0;
   double droneAltAmsl = 0.0;
 
+  /// GLOBAL_POSITION_INT hiç gelmediyse [droneAltAmsl] anlamsızdır (0.0).
+  /// Takeoff gibi mutlak irtifa isteyen komutlar bunu kontrol etmelidir.
+  bool hasGlobalPosition = false;
+
+  int vtolState = 0; // 0: Undefined, 1: Transition, 3: MC, 4: FW
+
   // --- Bağlantı stream ---
   final _connCtrl = StreamController<bool>.broadcast();
   Stream<bool> get connectionStream => _connCtrl.stream;
@@ -43,6 +48,12 @@ class MavlinkService {
   // --- ACK stream ---
   final _ackCtrl = StreamController<CommandResult>.broadcast();
   Stream<CommandResult> get commandAckStream => _ackCtrl.stream;
+
+  /// Komut gönderilmeden önce yerel olarak reddedilirse (soket kapalı, drone
+  /// tanımlı değil, irtifa referansı yok) sebebi buradan yayınlanır.
+  /// UI bu mesajı gösterip "yanıt bekleniyor" kilidini açmalıdır.
+  final _errorCtrl = StreamController<String>.broadcast();
+  Stream<String> get errorStream => _errorCtrl.stream;
 
   // --- Raw frame stream (TelemetryService tarafından dinlenir) ---
   final _rawFrameCtrl = StreamController<MavlinkFrame>.broadcast();
@@ -57,9 +68,15 @@ class MavlinkService {
   /// Yalnızca bizim gönderdiğimiz komutlara ait ACK'ler UI'a iletilir.
   static const Set<int> _ownCommands = {21, 22, 34, 176, 192, 400, 3000};
 
-  Future<void> init() async {
-    await _udp.bind((dg) => _parser.parse(dg.data));
+  /// UDP soketi açılamadıysa sebebi; açıldıysa null.
+  String? get socketError => _udp.isOpen ? null : _udp.lastError;
+
+  bool _started = false;
+
+  Future<bool> init() async {
+    final ok = await _udp.bind((dg) => _parser.parse(dg.data));
     _startKeepAlive();
+    return ok;
   }
 
   void setTarget(String host, int port) {
@@ -68,6 +85,10 @@ class MavlinkService {
   }
 
   void _startKeepAlive() {
+    // MavlinkParser'in stream'i tek abonelik (single-subscription) destekler;
+    // init() iki kez cagrilirsa ikinci listen() exception firlatir.
+    if (_started) return;
+    _started = true;
     _keepAliveTimer = Timer.periodic(const Duration(seconds: 1), (_) => sendHeartbeat());
     _parser.stream.listen(_onFrame);
   }
@@ -91,6 +112,11 @@ class MavlinkService {
       droneLat = pos.lat / 1e7;
       droneLon = pos.lon / 1e7;
       droneAltAmsl = pos.alt / 1000.0;
+      hasGlobalPosition = true;
+    }
+    if (frame.message is ExtendedSysState) {
+      final st = frame.message as ExtendedSysState;
+      vtolState = st.vtolState;
     }
     if (frame.message is CommandAck) {
       _handleAck(frame.message as CommandAck);
@@ -103,18 +129,26 @@ class MavlinkService {
       _connCtrl.add(status);
     }
     _timeoutTimer?.cancel();
-    _timeoutTimer = Timer(const Duration(seconds: 8), () {
+    _timeoutTimer = Timer(const Duration(seconds: 15), () {
       _isConnected = false;
+      hasGlobalPosition = false;
       _connCtrl.add(false);
     });
   }
 
   void _handleAck(CommandAck ack) {
-    if (!_ownCommands.contains(ack.command)) {
-      debugPrint('📨 ACK yoksayıldı — CMD #${ack.command}');
+    // COMMAND_ACK'in hedefi biz miyiz? Aynı MAVProxy bağlantısında QGC de
+    // varsa onun komutlarının yanıtları da bize düşer; targetSystem alanı
+    // MAVLink 2 eklentisi olduğu için 0 gelmesi "bilinmiyor" demektir.
+    if (ack.targetSystem != 0 && ack.targetSystem != _systemId) {
       return;
     }
-    
+
+    if (!_ownCommands.contains(ack.command)) {
+      debugPrint('ACK yoksayildi - CMD #${ack.command}');
+      return;
+    }
+
     // Timer'ı iptal et
     _pendingCommands[ack.command]?.cancel();
     _pendingCommands.remove(ack.command);
@@ -124,7 +158,7 @@ class MavlinkService {
       result:  ack.result,
       label:   _label(ack.command),
     );
-    debugPrint('📨 ACK — ${result.label}: ${result.resultText}');
+    debugPrint('ACK - ${result.label}: ${result.resultText}');
     if (!_ackCtrl.isClosed) _ackCtrl.add(result);
   }
 
@@ -141,6 +175,25 @@ class MavlinkService {
     }
   }
 
+  /// Komut yerel olarak reddedildiğinde UI'ı bilgilendirir.
+  void _reject(String reason) {
+    debugPrint('Komut gonderilemedi: $reason');
+    if (!_errorCtrl.isClosed) _errorCtrl.add(reason);
+  }
+
+  /// Komut göndermeye hazır mıyız?
+  bool _ready() {
+    if (droneSystemId == null || droneComponentId == null) {
+      _reject('Araç henüz tanınmadı (heartbeat yok) — komut gönderilmedi.');
+      return false;
+    }
+    if (!_udp.isOpen) {
+      _reject(_udp.lastError ?? 'UDP soketi kapalı — komut gönderilmedi.');
+      return false;
+    }
+    return true;
+  }
+
   // ─── Komut API'si ─────────────────────────────────────────────────────────
 
   void sendHeartbeat() {
@@ -149,16 +202,25 @@ class MavlinkService {
       customMode: 0, systemStatus: 4, mavlinkVersion: 3,
     ));
   }
-  
+
   void sendArmDisarm(bool arm) {
     _sendCommand(400, p1: arm ? 1.0 : 0.0);
   }
 
   void sendLand() => _sendCommand(21);
 
-  /// Takeoff — verilen irtifaya kalkış
+  /// Takeoff — verilen irtifaya kalkış.
+  ///
+  /// COMMAND_LONG ile gönderilen MAV_CMD_NAV_TAKEOFF'ta param7 AMSL irtifadır;
+  /// bu yüzden aracın mevcut AMSL irtifasının üzerine ekleriz. Araçtan hiç
+  /// GLOBAL_POSITION_INT gelmediyse referans irtifa 0 olur ve komut deniz
+  /// seviyesine kalkış anlamına gelir — bu durumda komut gönderilmez.
   void sendTakeoff(double altitude) {
-    if (droneSystemId == null) return;
+    if (!_ready()) return;
+    if (!hasGlobalPosition) {
+      _reject('İHA konumu/irtifası henüz alınmadı — kalkış komutu gönderilmedi.');
+      return;
+    }
     sendMessage(CommandLong(
       targetSystem: droneSystemId!, targetComponent: droneComponentId!,
       command: 22, confirmation: 0,
@@ -185,7 +247,7 @@ class MavlinkService {
     // Drone Follow'da yaklaşma (approaching) safhasındaysa DO_REPOSITION ile ilerliyordur.
     // Mod zaten LOITER olduğu için sadece mod değiştirmek onu durdurmaz, son hedefe gitmeye devam eder.
     // Bu yüzden mevcut konumuna Reposition atarak olduğu yerde durmasını (fren yapmasını) sağlıyoruz.
-    if (droneLat != 0.0 && droneLon != 0.0 && droneAltAmsl != 0.0) {
+    if (hasGlobalPosition && droneLat != 0.0 && droneLon != 0.0) {
       sendReposition(droneLat, droneLon, droneAltAmsl);
     }
   }
@@ -201,7 +263,7 @@ class MavlinkService {
   }
 
   void sendOrbit({double radius = 50.0}) {
-    if (droneSystemId == null) return;
+    if (!_ready()) return;
     sendMessage(CommandLong(
       targetSystem: droneSystemId!, targetComponent: droneComponentId!,
       command: 34, confirmation: 0,
@@ -216,7 +278,7 @@ class MavlinkService {
   }
 
   void sendReposition(double lat, double lon, double alt) {
-    if (droneSystemId == null) return;
+    if (!_ready()) return;
     sendMessage(CommandLong(
       targetSystem: droneSystemId!, targetComponent: droneComponentId!,
       command: 192, confirmation: 0,
@@ -252,7 +314,7 @@ class MavlinkService {
   // ─── İç yardımcılar ───────────────────────────────────────────────────────
 
   void _sendCommand(int cmd, {double p1 = 0, double p2 = 0}) {
-    if (droneSystemId == null) return;
+    if (!_ready()) return;
     sendMessage(CommandLong(
       targetSystem: droneSystemId!, targetComponent: droneComponentId!,
       command: cmd, confirmation: 0,
@@ -264,7 +326,7 @@ class MavlinkService {
   /// SET_MODE (CMD 176) PX4 için: param1=1 (MAV_MODE_FLAG_CUSTOM_MODE_ENABLED)
   /// param2=mainMode, param3=subMode
   void _setPx4Mode(int mainMode, int subMode) {
-    if (droneSystemId == null) return;
+    if (!_ready()) return;
     sendMessage(CommandLong(
       targetSystem: droneSystemId!, targetComponent: droneComponentId!,
       command: 176, confirmation: 0,
@@ -303,6 +365,7 @@ class MavlinkService {
     _udp.close();
     _connCtrl.close();
     _ackCtrl.close();
+    _errorCtrl.close();
     _rawFrameCtrl.close();
   }
 }

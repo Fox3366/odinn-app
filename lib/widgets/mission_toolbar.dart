@@ -26,7 +26,7 @@ class MissionToolbar extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       decoration: BoxDecoration(
-        color: Colors.blueGrey[900]?.withOpacity(0.9),
+        color: Colors.blueGrey[900]?.withValues(alpha: 0.9),
         borderRadius: BorderRadius.circular(8),
       ),
       padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),

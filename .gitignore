@@ -43,3 +43,16 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# ODIN - proje ozel
+# YOLO model agirliklari (~6.5 MB, ilk calistirmada otomatik indirilir)
+*.pt
+# MAVProxy telemetri kayitlari
+*.tlog
+*.tlog.raw
+# Arac ciktilari / yerel yapilandirma
+analyze_output.txt
+muninn_ip.txt
+# QGroundControl referans kopyalari (repoya ait degil)
+/qgc_source/
+/qgc_temp/

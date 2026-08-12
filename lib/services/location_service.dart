@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -35,6 +36,35 @@ class LocationService {
     }
   }
 
+  /// Platforma göre konum ayarlarını üretir.
+  ///
+  /// Android'de kalıcı bir ön plan (foreground) bildirimi açılır: bu olmadan
+  /// ekran kapandığında sistem GPS akışını kısar ve Follow Me hedefi kaybeder.
+  /// [useMSLAltitude] ile irtifa WGS84 elipsoid yüksekliği yerine deniz
+  /// seviyesinden (AMSL) verilir — İHA da AMSL bildirdiği için ikisi
+  /// karşılaştırılabilir olur.
+  LocationSettings _buildSettings() {
+    if (!kIsWeb && Platform.isAndroid) {
+      return AndroidSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: 1,
+        useMSLAltitude: true,
+        foregroundNotificationConfig: const ForegroundNotificationConfig(
+          notificationTitle: 'ODİN — Follow Me aktif',
+          notificationText: 'Konum İHA\'ya gönderiliyor',
+          notificationChannelName: 'ODİN Konum Servisi',
+          enableWakeLock: true,
+          enableWifiLock: true,
+          setOngoing: true,
+        ),
+      );
+    }
+    return const LocationSettings(
+      accuracy: LocationAccuracy.high,
+      distanceFilter: 1,
+    );
+  }
+
   /// GPS stream başlatır. [onPosition] her yeni konumda çağrılır.
   Future<void> startListening({
     required void Function(Position p) onPosition,
@@ -45,11 +75,8 @@ class LocationService {
       onError('Lütfen GPS\'inizi açın');
       return;
     }
-    const settings = LocationSettings(
-      accuracy: LocationAccuracy.high,
-      distanceFilter: 1,
-    );
-    _sub = Geolocator.getPositionStream(locationSettings: settings).listen(
+    await _sub?.cancel();
+    _sub = Geolocator.getPositionStream(locationSettings: _buildSettings()).listen(
       onPosition,
       onError: (e) => onError(e.toString()),
     );

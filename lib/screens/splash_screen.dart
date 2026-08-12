@@ -95,7 +95,7 @@ class _SplashScreenState extends State<SplashScreen> with TickerProviderStateMix
         Center(
           child: AnimatedBuilder(
             animation: Listenable.merge([_radarAngle, _ringScale, _pulse]),
-            builder: (_, __) => CustomPaint(
+            builder: (_, _) => CustomPaint(
               size: Size(size.width * 0.78, size.width * 0.78),
               painter: RadarPainter(
                 angle: _radarAngle.value, ringProgress: _ringScale.value,
@@ -162,7 +162,7 @@ class _SplashScreenState extends State<SplashScreen> with TickerProviderStateMix
             child: Row(children: [
               AnimatedBuilder(
                 animation: _pulse,
-                builder: (_, __) => Container(
+                builder: (_, _) => Container(
                   width: 7, height: 7,
                   decoration: BoxDecoration(
                     color: AppColors.red.withValues(alpha: _pulse.value),

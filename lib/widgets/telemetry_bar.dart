@@ -47,6 +47,15 @@ class TelemetryBar extends StatelessWidget {
     return AppColors.white;
   }
 
+  String _vtolLabel() {
+    switch (telemetry.vtolState) {
+      case 1: return 'TRANSITION';
+      case 3: return 'MC';
+      case 4: return 'FW';
+      default: return 'BİLİNMİYOR';
+    }
+  }
+
   String _formatDuration(Duration d) {
     final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
     final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
@@ -148,6 +157,14 @@ class TelemetryBar extends StatelessWidget {
             value: telemetry.flightMode,
             color: _modeColor(),
           ),
+
+          // VTOL Durumu
+          if (telemetry.vtolState > 0)
+            TelemetryChip(
+              icon:  telemetry.vtolState == 4 ? Icons.airplanemode_active : Icons.flight_takeoff,
+              value: _vtolLabel(),
+              color: telemetry.vtolState == 1 ? AppColors.amber : AppColors.cyan,
+            ),
 
           // Uçuş Süresi
           if (telemetry.isArmed || flightTime > Duration.zero)

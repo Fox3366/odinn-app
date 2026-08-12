@@ -11,8 +11,12 @@ class BgScanPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final gp = Paint()..color = const Color(0xFF141414)..strokeWidth = 0.5;
     const step = 32.0;
-    for (double x = 0; x < size.width;  x += step) canvas.drawLine(Offset(x, 0), Offset(x, size.height), gp);
-    for (double y = 0; y < size.height; y += step) canvas.drawLine(Offset(0, y), Offset(size.width, y), gp);
+    for (double x = 0; x < size.width; x += step) {
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), gp);
+    }
+    for (double y = 0; y < size.height; y += step) {
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), gp);
+    }
 
     final scanY = (progress * size.height * 1.4) - size.height * 0.2;
     canvas.drawRect(

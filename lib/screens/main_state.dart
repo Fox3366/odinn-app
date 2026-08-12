@@ -33,6 +33,15 @@ class MainState extends Equatable {
   final bool mapFullscreen;
   final FollowState followState;
   final Uint8List? currentFrame;
+
+  /// Her yeni video karesinde artan sayac.
+  ///
+  /// [currentFrame] bilerek [props] disinda tutuldu: Equatable, listeleri
+  /// eleman eleman karsilastirir; JPEG karesini props'a koymak her emit'te
+  /// on binlerce byte'in karsilastirilmasi demekti. Kare degisimini bu ucuz
+  /// sayac temsil ediyor.
+  final int videoFrameSeq;
+
   final DroneTelemetry droneTelemetry;
   final FlightSettings flightSettings;
   final Duration flightTime;
@@ -51,6 +60,7 @@ class MainState extends Equatable {
     this.mapFullscreen = false,
     this.followState = FollowState.idle,
     this.currentFrame,
+    this.videoFrameSeq = 0,
     this.droneTelemetry = const DroneTelemetry(),
     this.flightSettings = const FlightSettings(),
     this.flightTime = Duration.zero,
@@ -70,6 +80,7 @@ class MainState extends Equatable {
     bool? mapFullscreen,
     FollowState? followState,
     Uint8List? currentFrame,
+    int? videoFrameSeq,
     DroneTelemetry? droneTelemetry,
     FlightSettings? flightSettings,
     Duration? flightTime,
@@ -88,6 +99,7 @@ class MainState extends Equatable {
       mapFullscreen: mapFullscreen ?? this.mapFullscreen,
       followState: followState ?? this.followState,
       currentFrame: currentFrame ?? this.currentFrame,
+      videoFrameSeq: videoFrameSeq ?? this.videoFrameSeq,
       droneTelemetry: droneTelemetry ?? this.droneTelemetry,
       flightSettings: flightSettings ?? this.flightSettings,
       flightTime: flightTime ?? this.flightTime,
@@ -108,7 +120,7 @@ class MainState extends Equatable {
         videoConnected,
         mapFullscreen,
         followState,
-        currentFrame,
+        videoFrameSeq,
         droneTelemetry,
         flightSettings,
         flightTime,

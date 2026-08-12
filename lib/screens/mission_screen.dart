@@ -126,7 +126,7 @@ class _MissionScreenState extends State<MissionScreen> {
           Container(
             margin: const EdgeInsets.only(right: 8),
             decoration: BoxDecoration(
-              color: Colors.blueGrey[900]?.withOpacity(0.8),
+              color: Colors.blueGrey[900]?.withValues(alpha: 0.8),
               shape: BoxShape.circle,
             ),
             child: IconButton(

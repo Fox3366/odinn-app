@@ -1,14 +1,9 @@
 import 'dart:async';
 import 'dart:math';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import '../core/app_colors.dart';
-import '../models/follow_state.dart';
-import '../models/flight_settings.dart';
-import '../models/drone_telemetry.dart';
 import '../painters/bg_scan_painter.dart';
 import '../widgets/top_bar.dart';
 import '../widgets/video_hud.dart';
@@ -39,7 +34,7 @@ class MainScreen extends StatelessWidget {
 }
 
 class _MainScreenBody extends StatefulWidget {
-  const _MainScreenBody({super.key});
+  const _MainScreenBody();
   @override
   State<_MainScreenBody> createState() => _MainScreenBodyState();
 }
@@ -217,7 +212,7 @@ class _MainScreenBodyState extends State<_MainScreenBody> with TickerProviderSta
           child: Stack(children: [
             AnimatedBuilder(
               animation: _bgCtrl,
-              builder: (_, __) => CustomPaint(
+              builder: (_, _) => CustomPaint(
                 size: MediaQuery.of(context).size,
                 painter: BgScanPainter(progress: _bgCtrl.value, red: AppColors.red),
               ),
@@ -313,7 +308,18 @@ class _MainScreenBodyState extends State<_MainScreenBody> with TickerProviderSta
             ),
             const SizedBox(height: 10),
             ElevatedButton.icon(
-              onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const MissionScreen())),
+              // MissionScreen ayri bir route oldugu icin MainScreen'in BlocProvider'i
+              // onun atasi degil. Cubit'i .value ile acikca tasiyoruz; aksi halde
+              // MissionScreen icindeki context.read<MainCubit>() exception firlatir.
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => BlocProvider.value(
+                    value: context.read<MainCubit>(),
+                    child: const MissionScreen(),
+                  ),
+                ),
+              ),
               icon: const Icon(Icons.map, color: Colors.white),
               label: const Text('HARİTA VE GÖREV PLANLAYICI', style: TextStyle(letterSpacing: 2, fontWeight: FontWeight.bold)),
               style: ElevatedButton.styleFrom(

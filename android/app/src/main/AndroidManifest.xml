@@ -1,8 +1,19 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- MAVLink/video UDP soketleri icin zorunlu. Bu izin sadece debug ve profile
+         manifestlerinde bulunuyordu; release APK'da soketler acilamiyordu. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
-    
+
+    <!-- Follow Me sirasinda ekran kapaninca GPS akisinin durmamasi icin
+         geolocator'un on plan (foreground) servisini calistirmasi gerekiyor. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+
     <application
         android:label="ODIN"
         android:name="${applicationName}"

@@ -1,9 +1,21 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
+/// PC'deki `odin_video_sender.py` betiğinden gelen parçalanmış (chunked) JPEG
+/// karelerini toplar ve tam kare olarak yayınlar.
+///
+/// Protokol: her datagram 8 baytlık başlıkla başlar —
+/// `frameId (uint32 BE) | chunkIndex (uint16 BE) | totalChunks (uint16 BE)`.
 class VideoService {
+  static const int _port = 5600;
+
+  /// Bu süre boyunca hiç veri gelmezse bağlantı koptu sayılır.
+  static const Duration _connTimeout = Duration(seconds: 3);
+
+  /// Bir karenin tüm parçalarının gelmesi için tanınan süre.
+  static const Duration _frameAssemblyTimeout = Duration(milliseconds: 150);
+
   final _frameCtrl = StreamController<Uint8List>.broadcast();
   final _connCtrl = StreamController<bool>.broadcast();
 
@@ -13,7 +25,14 @@ class VideoService {
   RawDatagramSocket? _socket;
   Timer? _timeoutTimer;
   Timer? _pingTimer;
+  Timer? _chunkTimeoutTimer;
   String? _targetIp;
+
+  /// Soket açılamadıysa sebebi.
+  String? lastError;
+
+  /// En son yayınlanan bağlantı durumu — her datagramda tekrar yayın yapmamak için.
+  bool _connected = false;
 
   // Frame montajı için
   int _currentFrameId = -1;
@@ -24,28 +43,34 @@ class VideoService {
     _targetIp = ip;
   }
 
-  Future<void> start() async {
+  Future<bool> start() async {
     try {
-      _socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 5600);
+      _socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, _port);
       _socket!.listen((event) {
         if (event == RawSocketEvent.read) {
           final dg = _socket?.receive();
           if (dg != null) _processDatagram(dg.data);
         }
       });
-      
+
       // Otonom (Zero-Config) Keşif için Ping
       _pingTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-        if (_targetIp != null && _targetIp!.isNotEmpty && _socket != null) {
+        final ip = _targetIp;
+        final socket = _socket;
+        if (ip != null && ip.isNotEmpty && socket != null) {
           try {
-            _socket!.send([1], InternetAddress(_targetIp!), 5600);
+            socket.send([1], InternetAddress(ip), _port);
           } catch (_) {}
         }
       });
-      
-      debugPrint('✅ Video servisi başlatıldı (Port: 5600)');
+
+      lastError = null;
+      debugPrint('Video servisi baslatildi (Port: $_port)');
+      return true;
     } catch (e) {
-      debugPrint('❌ Video soket hatası: $e');
+      lastError = 'Video soketi ($_port) acilamadi: $e';
+      debugPrint(lastError);
+      return false;
     }
   }
 
@@ -57,30 +82,52 @@ class VideoService {
     final chunkIdx = bd.getUint16(4, Endian.big);
     final totalChunks = bd.getUint16(6, Endian.big);
 
-    final chunkData = data.sublist(8);
-
-    // Yeni frame geldiyse eski parçaları temizle
-    if (frameId != _currentFrameId) {
-      _currentFrameId = frameId;
-      _chunks.clear();
-      _expectedChunks = totalChunks;
-    }
-
-    _chunks[chunkIdx] = chunkData;
+    if (totalChunks == 0 || chunkIdx >= totalChunks) return;
 
     _updateConnection();
 
+    if (frameId != _currentFrameId) {
+      // UDP sirali gelmeyebilir: yeni kare basladiktan sonra damlayan eski
+      // parcalar mevcut kareyi silip montaji bastan baslatmasin.
+      if (_currentFrameId >= 0 && _isOlderFrame(frameId)) return;
+
+      _currentFrameId = frameId;
+      _chunks.clear();
+      _expectedChunks = totalChunks;
+
+      // Zaman asimi kare basina bir kez kurulur; her datagramda timer
+      // yaratip iptal etmek gereksiz yuk olusturuyordu.
+      _chunkTimeoutTimer?.cancel();
+      _chunkTimeoutTimer = Timer(_frameAssemblyTimeout, () {
+        if (_chunks.isNotEmpty) {
+          debugPrint('Frame $_currentFrameId eksik parca nedeniyle dusuruldu '
+              '(${_chunks.length}/$_expectedChunks).');
+          _chunks.clear();
+        }
+      });
+    }
+
+    _chunks[chunkIdx] = data.sublist(8);
+
     // Tüm parçalar geldiyse resmi birleştir
     if (_chunks.length == _expectedChunks && _expectedChunks > 0) {
+      _chunkTimeoutTimer?.cancel();
       _assembleFrame();
     }
+  }
+
+  /// [frameId] mevcut kareden geride mi? uint32 sarmasini da hesaba katar.
+  bool _isOlderFrame(int frameId) {
+    final forwardDistance = (frameId - _currentFrameId) & 0xFFFFFFFF;
+    return forwardDistance > 0x80000000;
   }
 
   void _assembleFrame() {
     int totalLen = 0;
     for (int i = 0; i < _expectedChunks; i++) {
-      if (!_chunks.containsKey(i)) return; // Eksik parça varsa iptal
-      totalLen += _chunks[i]!.length;
+      final c = _chunks[i];
+      if (c == null) return; // Eksik parça varsa iptal
+      totalLen += c.length;
     }
 
     final frameData = Uint8List(totalLen);
@@ -91,15 +138,20 @@ class VideoService {
       offset += c.length;
     }
 
-    _frameCtrl.add(frameData);
+    if (!_frameCtrl.isClosed) _frameCtrl.add(frameData);
     _chunks.clear();
   }
 
   void _updateConnection() {
-    _connCtrl.add(true);
+    // Durum degismediyse yayin yapma: aksi halde her chunk icin (saniyede
+    // yuzlerce kez) UI state'i yeniden emit ediliyordu.
+    if (!_connected) {
+      _connected = true;
+      if (!_connCtrl.isClosed) _connCtrl.add(true);
+    }
     _timeoutTimer?.cancel();
-    // 3 saniye veri gelmezse bağlantı koptu say
-    _timeoutTimer = Timer(const Duration(seconds: 3), () {
+    _timeoutTimer = Timer(_connTimeout, () {
+      _connected = false;
       if (!_connCtrl.isClosed) _connCtrl.add(false);
     });
   }
@@ -107,7 +159,9 @@ class VideoService {
   void dispose() {
     _pingTimer?.cancel();
     _timeoutTimer?.cancel();
+    _chunkTimeoutTimer?.cancel();
     _socket?.close();
+    _socket = null;
     _frameCtrl.close();
     _connCtrl.close();
   }

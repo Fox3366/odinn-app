@@ -1,6 +1,12 @@
+import 'package:equatable/equatable.dart';
+
 /// Drone'dan gelen telemetri verilerini tutan değişmez veri sınıfı.
 /// TelemetryService tarafından üretilir, UI katmanı tarafından okunur.
-class DroneTelemetry {
+///
+/// Equatable: MainState'in props'unda yer aldigi icin deger esitligi sart.
+/// Aksi halde her telemetri emit'i (2 Hz) veri hic degismese bile tum
+/// ekrani yeniden cizdirirdi.
+class DroneTelemetry extends Equatable {
   final double batteryVoltage;   // Volt
   final int    batteryPercent;   // 0-100 (-1 = bilinmiyor)
   final double batteryCurrent;   // Amper
@@ -14,6 +20,7 @@ class DroneTelemetry {
   final String flightMode;      // İnsan-okunur uçuş modu
   final double heading;         // derece (0-360)
   final bool   isArmed;         // Motor silah durumu
+  final int    vtolState;       // 0=Bilinmiyor, 1=Transition, 3=MC, 4=FW
 
   const DroneTelemetry({
     this.batteryVoltage = 0.0,
@@ -29,6 +36,7 @@ class DroneTelemetry {
     this.flightMode     = 'BİLİNMİYOR',
     this.heading        = 0.0,
     this.isArmed        = false,
+    this.vtolState      = 0,
   });
 
   /// Sadece değişen alanlarla yeni kopya oluşturur.
@@ -46,6 +54,7 @@ class DroneTelemetry {
     String? flightMode,
     double? heading,
     bool?   isArmed,
+    int?    vtolState,
   }) {
     return DroneTelemetry(
       batteryVoltage: batteryVoltage ?? this.batteryVoltage,
@@ -61,8 +70,27 @@ class DroneTelemetry {
       flightMode:     flightMode     ?? this.flightMode,
       heading:        heading        ?? this.heading,
       isArmed:        isArmed        ?? this.isArmed,
+      vtolState:      vtolState      ?? this.vtolState,
     );
   }
+
+  @override
+  List<Object?> get props => [
+        batteryVoltage,
+        batteryPercent,
+        batteryCurrent,
+        throttle,
+        groundSpeed,
+        altitude,
+        relativeAlt,
+        distanceToGcs,
+        satelliteCount,
+        gpsFixType,
+        flightMode,
+        heading,
+        isArmed,
+        vtolState,
+      ];
 
   /// GPS fix kalitesini insan-okunur metin olarak döndürür.
   String get gpsFixLabel {
