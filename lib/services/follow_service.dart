@@ -16,6 +16,32 @@ class FollowService {
 
   final _mavlink = MavlinkService();
 
+  // ─── FOLLOW_TARGET.est_capabilities bit konumları ─────────────────────────
+  //
+  // MAVLink spec: "bit positions for tracker reporting capabilities
+  // (POS = 0, VEL = 1, ACCEL = 2, ATT + RATES = 3)". QGC bunlara HEADING = 4'ü
+  // ekler (FollowMe::MotionCapability).
+  //
+  // Bu sabitler isimlendirildi çünkü heading biti önceden `1 << 2` yazılmıştı:
+  // bit 2 ACCEL'dir; araca "ivme verilerim geçerli" denip ivme alanı sıfır
+  // gönderiliyordu ve heading hiç bildirilmiyordu.
+
+  /// Konum bildiriliyor.
+  static const int estCapPos = 0;
+
+  /// Hız bildiriliyor.
+  static const int estCapVel = 1;
+
+  /// İvme bildiriliyor — bu uygulama ivme üretmediği için hiç set edilmez.
+  static const int estCapAccel = 2;
+
+  /// Yönelme + açısal hız bildiriliyor — attitude_q doldurulmadığı için
+  /// hiç set edilmez.
+  static const int estCapAttRates = 3;
+
+  /// Yönelme (heading) bildiriliyor.
+  static const int estCapHeading = 4;
+
   /// MC geçişi bu süre içinde tamamlanmazsa geçiş başarısız sayılır.
   static const Duration _transitionTimeout = Duration(seconds: 30);
 
@@ -59,7 +85,23 @@ class FollowService {
   double _lastSentLon = 0.0;
   bool   _isFwSent    = false;
 
+  /// Follow moduna geçiş talebinin gönderildiği an.
+  ///
+  /// Araç modu BİLDİRENE kadar talep periyodik olarak tekrarlanır; bu süre
+  /// içinde de FOLLOW_TARGET akışı sürer (PX4'ün kestiricisi moda girmeden
+  /// önce örnek toplamış olur).
+  DateTime? _followModeRequestedAt;
+
+  /// Follow modu talebi bu süre içinde araç tarafından onaylanmazsa vazgeçilir.
+  static const Duration _followModeTimeout = Duration(seconds: 15);
+
+  /// Follow modu talebinin tekrar gönderilme aralığı.
+  static const Duration _followModeRetryInterval = Duration(seconds: 3);
+
+  DateTime? _lastFollowModeRequestSentAt;
+
   Timer? _timer;
+  StreamSubscription? _ackSub;
 
   final _stateCtrl = StreamController<FollowState>.broadcast();
   Stream<FollowState> get stateStream   => _stateCtrl.stream;
@@ -109,9 +151,29 @@ class FollowService {
     return _mavlink.droneAltAmsl;
   }
 
-  void start() {
+  /// Follow Me başlatılabilir mi? Başlatılamıyorsa sebebi döner, uygunsa null.
+  ///
+  /// Yerdeki bir araca Follow Me başlatmak, tailsitter'da kullanıcı uzaktaysa
+  /// doğrudan SABİT KANADA GEÇİŞ komutu gönderilmesi demekti — araç yerde
+  /// dururken. Önceki tek kontrol "heartbeat geldi mi" idi.
+  String? startBlockReason() {
     if (_mavlink.droneSystemId == null) {
-      debugPrint('Drone bagli degil, Follow baslatilamaz.');
+      return 'Araç henüz tanınmadı — Follow Me başlatılamaz.';
+    }
+    if (!_mavlink.isArmed) {
+      return 'Araç ARM değil — Follow Me yalnızca havadayken başlatılabilir.';
+    }
+    if (_mavlink.isOnGround) {
+      return 'Araç yerde — önce kalkış yapın, sonra Follow Me başlatın.';
+    }
+    return null;
+  }
+
+  void start() {
+    final blocked = startBlockReason();
+    if (blocked != null) {
+      debugPrint('Follow baslatilamadi: $blocked');
+      if (!_warningCtrl.isClosed) _warningCtrl.add(blocked);
       return;
     }
     _active              = true;
@@ -121,6 +183,8 @@ class FollowService {
     _isFwSent            = false;
     _lastSentLat         = 0.0;
     _lastSentLon         = 0.0;
+    _followModeRequestedAt = null;
+    _listenForTransitionAck();
     _setState(FollowState.approaching);
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -128,13 +192,53 @@ class FollowService {
     });
   }
 
+  /// VTOL geçiş komutunun COMMAND_ACK'ini dinler.
+  ///
+  /// Önceden geçiş reddedilse bile 30 saniyelik zaman aşımı doluncaya kadar
+  /// bekleniyordu. Artık ret anında tepki verilir.
+  void _listenForTransitionAck() {
+    _ackSub?.cancel();
+    _ackSub = _mavlink.commandAckStream.listen((r) {
+      if (!_active || r.command != 3000 || !_transitioning) return;
+      if (r.accepted) return;
+      debugPrint('VTOL gecis komutu reddedildi (${r.resultText}).');
+      _transitioning       = false;
+      _transitionStartedAt = null;
+      if (_transitionAttempts >= _maxTransitionAttempts) {
+        _abort('VTOL geçişi araç tarafından reddedildi (${r.resultText}). Follow Me durduruldu.');
+      } else {
+        _isFwSent = false;
+        _setState(FollowState.approaching);
+      }
+    });
+  }
+
+  /// Follow Me'yi durdurur ve aracı bulunduğu yerde bekletir.
+  ///
+  /// Kullanıcı Follow Me'yi elle kapattığında kullanılır: aksi halde araç son
+  /// gönderilen hedefe gitmeye devam eder.
   void stop() {
+    cancel();
+    _mavlink.sendHold();
+  }
+
+  /// Follow Me döngüsünü araca hiçbir komut göndermeden durdurur.
+  ///
+  /// ORBIT, LAND, RTL gibi başka bir komut gönderilmeden ÖNCE çağrılır.
+  /// [stop] burada kullanılamaz: göndereceği HOLD, hemen ardından gelen asıl
+  /// komutla yarışır. Bu çağrı olmadan Follow Me zamanlayıcısı arka planda
+  /// çalışmaya devam edip saniyede bir REPOSITION/FOLLOW_TARGET göndererek
+  /// kullanıcının komutunu eziyordu — UI'da Follow kapalı görünse bile.
+  void cancel() {
     _active              = false;
     _transitioning       = false;
     _transitionStartedAt = null;
+    _followModeRequestedAt = null;
+    _lastFollowModeRequestSentAt = null;
     _timer?.cancel();
+    _ackSub?.cancel();
+    _ackSub = null;
     _setState(FollowState.idle);
-    _mavlink.sendHold();
   }
 
   /// Follow Me'yi durdurur ve sebebini UI'a bildirir.
@@ -151,8 +255,7 @@ class FollowService {
         _transitioning       = false;
         _transitionStartedAt = null;
         _transitionAttempts  = 0;
-        _setState(FollowState.following);
-        _mavlink.sendFollowMode();
+        _enterFollowing();
         return;
       }
 
@@ -213,8 +316,7 @@ class FollowService {
     } else if (!_isVtol) {
       // VTOL olmayan araçta geçiş diye bir şey yok, doğrudan follow moduna geç.
       debugPrint('Kritik mesafe, arac VTOL degil: dogrudan Follow moduna geciliyor.');
-      _setState(FollowState.following);
-      _mavlink.sendFollowMode();
+      _enterFollowing();
     } else {
       // Kritik mesafe: multicopter moduna geç, ardından follow modu etkinleştir
       debugPrint('Kritik mesafe (<${thresholdNearM}m): MC transition baslatiliyor...');
@@ -226,36 +328,54 @@ class FollowService {
     }
   }
 
+  /// Takip safhasına girer: ÖNCE hedef akışını başlatır, SONRA modu ister.
+  ///
+  /// Sıra önemli. PX4'ün follow-target kestiricisi moda girmeden önce birkaç
+  /// örnek görmüş olmalı; ayrıca akış kesilirse PX4 emniyete geçer. Önceden
+  /// önce mod komut ediliyor, ilk paket bir sonraki 1 Hz tick'te (1 s'ye kadar
+  /// sonra) gidiyordu.
+  void _enterFollowing() {
+    _setState(FollowState.following);
+    _sendFollowTargetPacket();
+    _requestFollowMode();
+    _followModeRequestedAt = DateTime.now();
+  }
+
+  void _requestFollowMode() {
+    _mavlink.sendFollowMode();
+    _lastFollowModeRequestSentAt = DateTime.now();
+  }
+
   void _handleFollowing(double dist) {
-    // QGC Mantığı: vx, vy hesapla
-    double vx = 0.0;
-    double vy = 0.0;
-    int estCap = 1; // 1 << 0 (POS)
+    // Akış her koşulda sürer — araç modu henüz bildirmemiş olsa bile.
+    _sendFollowTargetPacket();
 
-    if (_gcsSpeed > 0.0) {
-      estCap |= (1 << 1); // 1 << 1 (VEL)
-      final dirRad = _gcsHeading * (math.pi / 180.0);
-      vx = math.cos(dirRad) * _gcsSpeed;
-      vy = math.sin(dirRad) * _gcsSpeed;
+    // QGC (FollowMe::_isFollowFlightMode) hedef akışını yalnızca aracın
+    // BİLDİRDİĞİ mod Follow olduğunda yayınlar; modu komut edip varsaymaz.
+    // Burada durum makinesini koruyoruz ama aynı ilkeyi uyguluyoruz: araç
+    // modu doğrulayana kadar talep tekrarlanır, doğrulanmazsa vazgeçilir.
+    //
+    // Önceden mod komutu gönderilip durum doğrudan "following" yapılıyordu;
+    // mod reddedilirse arayüz "takip ediyor" derken araç son REPOSITION
+    // hedefine gitmeye devam ediyordu.
+    if (!_mavlink.isInFollowMode) {
+      final requestedAt = _followModeRequestedAt;
+      if (requestedAt != null &&
+          DateTime.now().difference(requestedAt) > _followModeTimeout) {
+        _abort('Araç Follow moduna geçmedi (${_followModeTimeout.inSeconds} sn). Follow Me durduruldu.');
+        return;
+      }
+      final lastSent = _lastFollowModeRequestSentAt;
+      if (lastSent == null ||
+          DateTime.now().difference(lastSent) > _followModeRetryInterval) {
+        debugPrint('Arac henuz Follow modunu bildirmedi, mod talebi tekrarlaniyor.');
+        _requestFollowMode();
+      }
+      return;
     }
 
-    if (_gcsHeading >= 0.0 && _gcsHeading.isFinite) {
-      estCap |= (1 << 2); // 1 << 2 (HEADING)
-    }
-
-    // NOT: FOLLOW_TARGET.alt hedefin (telefonun) irtifasıdır, İHA'nın değil.
-    // İHA'nın hedefin kaç metre üstünde uçacağını PX4 kendi FLW_TGT_HT
-    // parametresiyle belirler. Bu yüzden uygulamadaki takip irtifası ayarı
-    // yaklaşma safhasındaki DO_REPOSITION komutuna uygulanır; burada İHA'nın
-    // kendi irtifası gönderilerek mevcut yükseklik korunur.
-    _mavlink.sendFollowTarget(
-      lat: _gcsLat,
-      lon: _gcsLon,
-      alt: _mavlink.droneAltAmsl,
-      vel: [vx, vy, 0.0],
-      posCov: [_gcsAccH, _gcsAccH, _gcsAccV],
-      estCapabilities: estCap,
-    );
+    // Mod doğrulandı; bundan sonra yalnızca akış sürer.
+    _followModeRequestedAt = null;
 
     if (dist > thresholdFarM * 1.5) {
       debugPrint('Mesafe cok artti, approaching moduna donuluyor...');
@@ -263,6 +383,56 @@ class FollowService {
       _isFwSent = false;
       _setState(FollowState.approaching);
     }
+  }
+
+  /// Tek bir FOLLOW_TARGET paketi yayınlar.
+  void _sendFollowTargetPacket() {
+    // QGC Mantığı (FollowMe::_sendGCSMotionReport): vx, vy hesapla
+    double vx = 0.0;
+    double vy = 0.0;
+    int estCap = 1 << estCapPos;
+
+    if (_gcsSpeed > 0.0) {
+      estCap |= (1 << estCapVel);
+      final dirRad = _gcsHeading * (math.pi / 180.0);
+      vx = math.cos(dirRad) * _gcsSpeed;
+      vy = math.sin(dirRad) * _gcsSpeed;
+    }
+
+    if (_gcsHeading >= 0.0 && _gcsHeading.isFinite) {
+      estCap |= (1 << estCapHeading);
+    }
+
+    // İRTİFA POLİTİKASI
+    //
+    // İstenen davranış: araç takip sırasında BULUNDUĞU İRTİFAYI korusun,
+    // telefonun GPS irtifasını takip etmesin. Telefon GPS'inin dikey hatası
+    // iyi koşulda bile birkaç metre; kötü bir okuma aracı yere indirebilir.
+    //
+    // Bu davranış ARAÇ TARAFINDAN sağlanır: PX4 parametresi
+    //   FLW_TGT_ALT_M = 0  ("2D Tracking: irtifayı home'a göre sabit tut,
+    //                        yalnızca XY konumunu takip et")  ← PX4 varsayılanı
+    // Bu modda PX4 FOLLOW_TARGET.alt alanını hiç kullanmaz. PX4'ün kendi
+    // dokümantasyonu da 3D takip (değer 2) için "GPS irtifa sapması bunu
+    // genelde kullanışsız kılar" uyarısını yapar.
+    //
+    // Alana ne yazıyoruz: protokol burada HEDEFİN irtifasını ister, o yüzden
+    // telefonunki güvenilirse onu gönderiyoruz. Güvenilir değilse aracın kendi
+    // irtifasını gönderiyoruz — FLW_TGT_ALT_M yanlışlıkla 2 yapılmış olsa bile
+    // araç hatalı bir irtifaya inmek yerine bulunduğu yükseklikte kalır.
+    final double targetAlt =
+        _hasTrustworthyGcsAlt ? _gcsAlt : _mavlink.droneAltAmsl;
+
+    _mavlink.sendFollowTarget(
+      lat: _gcsLat,
+      lon: _gcsLon,
+      alt: targetAlt,
+      vel: [vx, vy, 0.0],
+      // FOLLOW_TARGET.position_cov spec'te "eph epv" olarak tanımlıdır ve
+      // QGC yalnızca [0] = eph ile [2] = epv doldurur; [1] kullanılmaz.
+      posCov: [_gcsAccH, 0.0, _gcsAccV],
+      estCapabilities: estCap,
+    );
   }
 
   void _sendRepositionIfMoved(double moveThreshold) {
@@ -282,6 +452,7 @@ class FollowService {
 
   void dispose() {
     _timer?.cancel();
+    _ackSub?.cancel();
     _stateCtrl.close();
     _warningCtrl.close();
   }

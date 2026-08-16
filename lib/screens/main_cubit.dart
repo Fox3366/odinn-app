@@ -205,8 +205,21 @@ class MainCubit extends Cubit<MainState> {
       emitMessage('GPS fix bekleniyor...', Icons.gps_off, AppColors.amber);
       return;
     }
-    HapticFeedback.mediumImpact();
     final newActive = !state.followActive;
+
+    // Follow Me yalnızca havadaki, ARM bir araçta başlatılabilir. Engel varsa
+    // durumu hic degistirmeden sebebini goster: aksi halde arayuz "aktif"
+    // gorunurken servis calismiyor olurdu.
+    if (newActive) {
+      final blocked = _follow.startBlockReason();
+      if (blocked != null) {
+        HapticFeedback.heavyImpact();
+        emitMessage(blocked, Icons.flight_land, AppColors.amber);
+        return;
+      }
+    }
+
+    HapticFeedback.mediumImpact();
     emit(state.copyWith(followActive: newActive));
     if (newActive) {
       _follow.start();
@@ -225,9 +238,20 @@ class MainCubit extends Cubit<MainState> {
     emitMessage(arm ? 'ARM gönderiliyor...' : 'DISARM gönderiliyor...', Icons.hourglass_top, AppColors.amber);
   }
 
+  /// Follow Me döngüsünü araca komut göndermeden durdurur.
+  ///
+  /// Follow Me dışındaki her uçuş komutundan önce çağrılır. Önceden yalnızca
+  /// [MainState.followActive] false yapılıyordu; [FollowService] ise arka
+  /// planda çalışmaya devam edip saniyede bir REPOSITION/FOLLOW_TARGET
+  /// göndererek kullanıcının az önce verdiği komutu eziyordu.
+  void _cancelFollow() {
+    _follow.cancel();
+  }
+
   void sendHold() {
     if (!requireConnection()) return;
     HapticFeedback.heavyImpact();
+    _cancelFollow();
     emit(state.copyWith(followActive: false, isCommandPending: true));
     _mavlink.sendHold();
     emitMessage('HOLD komutu gönderildi — yanıt bekleniyor...', Icons.hourglass_top, AppColors.amber);
@@ -236,22 +260,44 @@ class MainCubit extends Cubit<MainState> {
   void sendLand() {
     if (!requireConnection()) return;
     HapticFeedback.heavyImpact();
+    _cancelFollow();
     emit(state.copyWith(followActive: false, isCommandPending: true));
     _mavlink.sendLand();
     emitMessage('LAND komutu gönderildi — yanıt bekleniyor...', Icons.hourglass_top, AppColors.amber);
   }
 
+  /// PX4'ün orbit görevini kabul edebilmesi için gereken en küçük yarıçap.
+  ///
+  /// PX4'te ORBIT_RADIUS_MIN 1 m'dir ama bu değer, aracın seyir hızında
+  /// dönebilmesi için gereken merkezcil ivmeyi karşılamaz; komut ya reddedilir
+  /// ya da araç yarıçapı tutturamayıp hedef etrafında savrulur. QGC de harita
+  /// üzerindeki orbit çemberini bu ölçeklerin altına indirtmez.
+  static const double minOrbitRadiusM = 10.0;
+
   void sendOrbit(double radius) {
     if (!requireConnection()) return;
+
+    final effectiveRadius = radius < minOrbitRadiusM ? minOrbitRadiusM : radius;
+    if (effectiveRadius != radius) {
+      emitMessage(
+        'Orbit yarıçapı en az ${minOrbitRadiusM.toStringAsFixed(0)} m olmalı — '
+        '${effectiveRadius.toStringAsFixed(0)} m kullanılıyor.',
+        Icons.info_outline,
+        AppColors.amber,
+      );
+    }
+
     HapticFeedback.heavyImpact();
+    _cancelFollow();
     emit(state.copyWith(followActive: false, isCommandPending: true));
-    _mavlink.sendOrbit(radius: radius);
-    emitMessage('ORBİT komutu gönderildi (${radius.toStringAsFixed(0)}m) — yanıt bekleniyor...', Icons.hourglass_top, AppColors.amber);
+    _mavlink.sendOrbit(radius: effectiveRadius);
+    emitMessage('ORBİT komutu gönderildi (${effectiveRadius.toStringAsFixed(0)}m) — yanıt bekleniyor...', Icons.hourglass_top, AppColors.amber);
   }
 
   void sendStabilize() {
     if (!requireConnection()) return;
     HapticFeedback.heavyImpact();
+    _cancelFollow();
     emit(state.copyWith(followActive: false, isCommandPending: true));
     _mavlink.sendStabilize();
     emitMessage('STABİLİZE komutu gönderildi — yanıt bekleniyor...', Icons.hourglass_top, AppColors.amber);
@@ -268,6 +314,7 @@ class MainCubit extends Cubit<MainState> {
   void sendRtl() {
     if (!requireConnection()) return;
     HapticFeedback.heavyImpact();
+    _cancelFollow();
     emit(state.copyWith(followActive: false, isCommandPending: true));
     _mavlink.sendRtl();
     emitMessage('RTL komutu gönderildi — yanıt bekleniyor...', Icons.hourglass_top, AppColors.amber);
@@ -282,12 +329,18 @@ class MainCubit extends Cubit<MainState> {
     emitMessage('$modeStr geçiş komutu gönderildi...', Icons.hourglass_top, AppColors.cyan);
   }
 
+  /// Görevi başlatır: PX4 MISSION moduna geçer, mod ONAYLANIRSA ARM eder.
+  ///
+  /// ARM'ı [MavlinkService] mod ACK'ini bekleyerek gönderir (QGC startMission
+  /// akışı). Motorlar çalışacağı için çağıran taraf önce uçuş öncesi kontrol
+  /// listesini göstermelidir.
   void sendMissionStart() {
     if (!requireConnection()) return;
     HapticFeedback.heavyImpact();
+    _cancelFollow();
     emit(state.copyWith(followActive: false, isCommandPending: true));
     _mavlink.sendMissionStart();
-    emitMessage('GÖREV komutu gönderildi — yanıt bekleniyor...', Icons.hourglass_top, AppColors.amber);
+    emitMessage('GÖREV modu gönderildi — onaylanırsa ARM edilecek...', Icons.hourglass_top, AppColors.amber);
   }
 
   @override

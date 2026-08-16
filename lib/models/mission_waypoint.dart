@@ -31,6 +31,23 @@ extension MissionCommandTypeExtension on MissionCommandType {
     }
   }
 
+  /// MAV_CMD_DO_VTOL_TRANSITION (3000) için param1 = hedef MAV_VTOL_STATE.
+  ///
+  /// MAV_VTOL_STATE_MC = 3, MAV_VTOL_STATE_FW = 4. QGC de
+  /// (Vehicle::vtolInFwdFlight) bu eşlemeyi kullanır. Geçiş komutu olmayan
+  /// öğeler için null döner.
+  ///
+  /// Eşleme burada tutuluyor ki hem canlı komut yolu (MavlinkService) hem
+  /// görev yükleme yolu (MissionService) tek kaynaktan beslensin — ikisi ayrı
+  /// yazıldığında görev yolundaki eşleme ters kalmıştı.
+  double? get vtolTransitionState {
+    switch (this) {
+      case MissionCommandType.transitionToFw: return 4.0; // MAV_VTOL_STATE_FW
+      case MissionCommandType.transitionToMc: return 3.0; // MAV_VTOL_STATE_MC
+      default: return null;
+    }
+  }
+
   String get label {
     switch (this) {
       case MissionCommandType.waypoint: return 'Ara Nokta (Git)';
@@ -60,15 +77,19 @@ class MissionWaypoint {
   bool autoContinue;
   int frame; // MAV_FRAME, default to MAV_FRAME_GLOBAL_RELATIVE_ALT_INT (6)
 
+  /// QGC, görev öğelerinde bekleme süresi / kabul yarıçapı / geçiş yarıçapı
+  /// için sayısal 0 gönderir; yalnızca yaw NaN olabilir ("yaw'ı serbest
+  /// bırak"). NaN bırakılan param1-param3 PX4'ün görev fizibilite kontrolünde
+  /// öğenin reddedilmesine yol açabiliyordu.
   MissionWaypoint({
-    required this.position, 
+    required this.position,
     this.altitude = 50.0,
     this.commandType = MissionCommandType.waypoint,
-    this.param1 = double.nan,
-    this.param2 = double.nan,
-    this.param3 = double.nan,
-    this.param4 = double.nan,
+    this.param1 = 0.0,
+    this.param2 = 0.0,
+    this.param3 = 0.0,
+    this.param4 = double.nan, // Yaw: NaN = serbest
     this.autoContinue = true,
-    this.frame = 6, 
+    this.frame = 6,
   });
 }

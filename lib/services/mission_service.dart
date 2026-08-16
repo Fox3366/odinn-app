@@ -67,8 +67,20 @@ class MissionService {
     _startTimeout();
   }
 
+  /// MAV_VTOL_STATE_MC — multikopter kanadı. Geçiş tipi çözülemezse
+  /// güvenli taraf: aracı multikoptere al.
+  static const double _mavVtolStateMc = 3.0;
+
   void _onFrame(MavlinkFrame frame) {
     if (_currentState != MissionState.uploading) return;
+
+    // Görev protokolü yalnızca tanınan araçla yürütülür.
+    //
+    // Aynı MAVLink hattında ikinci bir GCS (ör. QGroundControl) varsa onun
+    // MISSION_REQUEST / MISSION_ACK paketleri de bize düşer. Filtre olmadan
+    // yükleme yarıda "başarılı" görünebilir ya da yanlış sequence gönderilir.
+    final droneSysId = _mavlink.droneSystemId;
+    if (droneSysId != null && frame.systemId != droneSysId) return;
 
     final msg = frame.message;
 
@@ -117,13 +129,26 @@ class MissionService {
     int y = (wp.position.longitude * 1e7).toInt();
     double z = wp.altitude;
 
+    // NaN parametreler MAV_CMD tanımlarında "değiştirme/varsayılan" anlamına
+    // gelir, ancak görev öğelerinde QGC bekleme süresi, kabul yarıçapı ve
+    // geçiş yarıçapı için sayısal 0 gönderir. NaN bırakıldığında PX4'ün görev
+    // fizibilite kontrolü öğeyi reddedebiliyor. Yalnızca yaw (param4) NaN
+    // kalabilir — orada NaN "yaw'ı serbest bırak" demektir.
+    if (p1.isNaN) p1 = 0.0;
+    if (p2.isNaN) p2 = 0.0;
+    if (p3.isNaN) p3 = 0.0;
+
     // QGC Standartlarına Göre Parametre ve Frame Düzenlemesi
-    if (wp.commandType == MissionCommandType.transitionToFw || 
+    if (wp.commandType == MissionCommandType.transitionToFw ||
         wp.commandType == MissionCommandType.transitionToMc) {
       // DO komutları (Transition) MAV_FRAME_MISSION (2) kullanır ve x, y, z sıfırdır.
       frame = 2;
       x = 0; y = 0; z = 0.0;
-      p1 = (wp.commandType == MissionCommandType.transitionToFw) ? 3.0 : 4.0;
+      // MAV_CMD_DO_VTOL_TRANSITION param1 = hedef MAV_VTOL_STATE.
+      // Eşleme daha önce ters yazılmıştı: "Sabit Kanata Geç" öğesi araca MC
+      // geçişi, "MC'ye Geç" öğesi ise FW geçişi komutu gönderiyordu.
+      p1 = wp.commandType.vtolTransitionState ?? _mavVtolStateMc;
+      p2 = 0.0; p3 = 0.0; p4 = 0.0; // QGC: param 2-7 kullanılmaz
     } else if (wp.commandType == MissionCommandType.rtl) {
       // RTL genelde konumsuz bir MAV_FRAME_MISSION komutudur.
       frame = 2;

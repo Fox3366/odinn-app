@@ -34,6 +34,21 @@ class LocationService {
         onWarning('Arka plan konum izni yok — Follow Me arka planda çalışmaz!');
       }
     }
+
+    // Android 13+ (API 33) bildirim izni.
+    //
+    // Ön plan konum servisi kalıcı bir bildirim gösterir; bu izin verilmezse
+    // bildirim kullanıcıya görünmez. Servis yine de çalışır, bu yüzden izin
+    // reddi Follow Me'yi engellemez — yalnızca uyarılır.
+    if (!kIsWeb && Platform.isAndroid) {
+      final notif = await Permission.notification.status;
+      if (notif.isDenied) {
+        final r = await Permission.notification.request();
+        if (r.isDenied || r.isPermanentlyDenied) {
+          onWarning('Bildirim izni yok — konum servisi bildirimi görünmeyecek.');
+        }
+      }
+    }
   }
 
   /// Platforma göre konum ayarlarını üretir.
