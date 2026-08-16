@@ -39,6 +39,35 @@ class MavlinkService {
 
   int vtolState = 0; // 0: Undefined, 1: Transition, 3: MC, 4: FW
 
+  /// MAV_LANDED_STATE — 0: Bilinmiyor, 1: Yerde, 2: Havada, 3: Kalkış, 4: İniş.
+  int landedState = 0;
+
+  int _customMode = 0;
+  bool _isArmed = false;
+
+  /// Aracın motorları çalışıyor mu? (HEARTBEAT.base_mode)
+  bool get isArmed => _isArmed;
+
+  /// Araç yerde olduğunu BİLDİRİYOR mu?
+  ///
+  /// Durum bilinmiyorsa (MAV_LANDED_STATE_UNDEFINED) false döner — "yerde
+  /// değil" varsayımı yapılmaz, yalnızca "yerde olduğunu bilmiyoruz" denir.
+  bool get isOnGround => landedState == 1;
+
+  /// Araç havada olduğunu BİLDİRİYOR mu? (kalkış safhası dahil)
+  bool get isAirborne => landedState == 2 || landedState == 3;
+
+  /// PX4 custom_mode yerleşimi: bit 16-23 main_mode, bit 24-31 sub_mode.
+  int get px4MainMode => (_customMode >> 16) & 0xFF;
+  int get px4SubMode => (_customMode >> 24) & 0xFF;
+
+  /// Araç, BİLDİRDİĞİ uçuş moduna göre Follow Me'de mi?
+  ///
+  /// QGC (FollowMe::_isFollowFlightMode) hedef akışını yalnızca aracın
+  /// bildirdiği mod Follow olduğunda yayınlar; modu komut edip varsaymaz.
+  bool get isInFollowMode =>
+      px4MainMode == _px4MainAuto && px4SubMode == _px4SubFollow;
+
   // --- Bağlantı stream ---
   final _connCtrl = StreamController<bool>.broadcast();
   Stream<bool> get connectionStream => _connCtrl.stream;
@@ -67,6 +96,37 @@ class MavlinkService {
 
   /// Yalnızca bizim gönderdiğimiz komutlara ait ACK'ler UI'a iletilir.
   static const Set<int> _ownCommands = {21, 22, 34, 176, 192, 400, 3000};
+
+  // ─── MAVLink sabitleri (QGC referans alınarak) ────────────────────────────
+
+  /// MAV_FRAME_GLOBAL — enlem/boylam WGS84, irtifa AMSL.
+  /// QGC, DO_ORBIT ve DO_REPOSITION'ı bu frame ile COMMAND_INT olarak gönderir.
+  static const int _mavFrameGlobal = 0;
+
+  /// MAV_DO_REPOSITION_FLAGS_CHANGE_MODE — aracı guided moda geçirir.
+  static const double _repositionFlagsChangeMode = 1.0;
+
+  /// ORBIT_YAW_BEHAVIOUR_UNCHANGED — aracın mevcut/varsayılan yaw davranışını korur.
+  ///
+  /// Önceden 4.0 gönderiliyordu; 4 = ORBIT_YAW_BEHAVIOUR_RC_CONTROLLED'dır ve
+  /// RC girişi olmayan bir kurulumda yaw'ı kumandaya devreder.
+  static const double _orbitYawBehaviourUnchanged = 5.0;
+
+  /// PX4 custom_mode: main_mode = AUTO.
+  static const int _px4MainAuto = 4;
+  static const int _px4SubMission = 4;
+  static const int _px4SubRtl = 5;
+  static const int _px4SubLand = 6;
+  static const int _px4SubFollow = 8;
+
+  /// SET_MODE (176) ACK'i geldiğinde UI'da gösterilecek etiket.
+  /// LAND/RTL/HOLD gibi eylemler PX4'te mod değişimiyle yapıldığı için
+  /// ham "SET_MODE" yerine eylemin adı gösterilir.
+  String _modeLabel = 'MOD DEĞİŞİMİ';
+
+  /// Görev modu ACK'i kabul edilirse ARM gönderilecek mi?
+  /// QGC'nin startMission akışı: önce modu doğrula, sonra ARM et.
+  bool _armAfterModeAck = false;
 
   /// UDP soketi açılamadıysa sebebi; açıldıysa null.
   String? get socketError => _udp.isOpen ? null : _udp.lastError;
@@ -104,9 +164,20 @@ class MavlinkService {
       if (hb.autopilot == 12 && hb.type != 6) {
         droneSystemId    = frame.systemId;
         droneComponentId = frame.componentId;
+        _customMode      = hb.customMode;
+        _isArmed         = (hb.baseMode & 128) != 0; // MAV_MODE_FLAG_SAFETY_ARMED
         _updateConnection(true);
       }
     }
+    // Konum ve VTOL durumu YALNIZCA tanınan araçtan alınır.
+    //
+    // Bu filtre olmadan hatta bulunan baska bir MAVLink dugumunun (MAVProxy,
+    // ikinci bir GCS, baska bir arac) GLOBAL_POSITION_INT'i droneLat/droneLon/
+    // droneAltAmsl uzerine yaziyordu. Bu degerler ORBIT merkezi, REPOSITION
+    // hedefi ve TAKEOFF irtifa referansi olarak kullanildigi icin yabanci bir
+    // konum aracin yanlis yere ya da yanlis irtifaya gitmesine yol acabilir.
+    if (droneSystemId != null && frame.systemId != droneSystemId) return;
+
     if (frame.message is GlobalPositionInt) {
       final pos = frame.message as GlobalPositionInt;
       droneLat = pos.lat / 1e7;
@@ -117,6 +188,7 @@ class MavlinkService {
     if (frame.message is ExtendedSysState) {
       final st = frame.message as ExtendedSysState;
       vtolState = st.vtolState;
+      landedState = st.landedState;
     }
     if (frame.message is CommandAck) {
       _handleAck(frame.message as CommandAck);
@@ -131,7 +203,16 @@ class MavlinkService {
     _timeoutTimer?.cancel();
     _timeoutTimer = Timer(const Duration(seconds: 15), () {
       _isConnected = false;
+      // Bagli degilken elde kalan konum artik gecerli degil. Temizlenmezse
+      // bagi kopmus bir aracin eski koordinatlari ORBIT/REPOSITION hedefi
+      // olarak kullanilabiliyordu.
       hasGlobalPosition = false;
+      droneLat = 0.0;
+      droneLon = 0.0;
+      droneAltAmsl = 0.0;
+      landedState = 0;
+      _isArmed = false;
+      _armAfterModeAck = false;
       _connCtrl.add(false);
     });
   }
@@ -160,6 +241,18 @@ class MavlinkService {
     );
     debugPrint('ACK - ${result.label}: ${result.resultText}');
     if (!_ackCtrl.isClosed) _ackCtrl.add(result);
+
+    // QGC'nin startMission akisi: mod degisimi DOGRULANDIKTAN sonra ARM edilir.
+    // Onceden mod komutunun ardindan 500 ms sabit gecikmeyle kosulsuz ARM
+    // gonderiliyordu; mod reddedilse bile motorlar calisiyordu.
+    if (ack.command == 176 && _armAfterModeAck) {
+      _armAfterModeAck = false;
+      if (result.accepted) {
+        sendArmDisarm(true);
+      } else {
+        _reject('Görev moduna geçilemedi — ARM gönderilmedi.');
+      }
+    }
   }
 
   String _label(int cmd) {
@@ -167,8 +260,8 @@ class MavlinkService {
       case 21:   return 'LAND';
       case 22:   return 'TAKEOFF';
       case 34:   return 'ORBIT';
-      case 176:  return 'SET_MODE';
-      case 192:  return 'REPOSITION';
+      case 176:  return _modeLabel;
+      case 192:  return 'KONUM KOMUTU';
       case 400:  return 'ARM/DISARM';
       case 3000: return 'VTOL GEÇİŞ';
       default:   return 'CMD_$cmd';
@@ -207,7 +300,12 @@ class MavlinkService {
     _sendCommand(400, p1: arm ? 1.0 : 0.0);
   }
 
-  void sendLand() => _sendCommand(21);
+  /// LAND — bulunulan yere iniş.
+  ///
+  /// QGC (PX4FirmwarePlugin::guidedModeLand) MAV_CMD_NAV_LAND göndermez,
+  /// aracı PX4'ün AUTO_LAND moduna alır. Mod değişimi PX4'te her uçuş
+  /// safhasında kabul edilirken NAV_LAND komutu bazı durumlarda reddedilir.
+  void sendLand() => _setPx4Mode(_px4MainAuto, _px4SubLand, label: 'LAND');
 
   /// Takeoff — verilen irtifaya kalkış.
   ///
@@ -230,62 +328,107 @@ class MavlinkService {
   }
 
   /// RTL — Return to Launch, PX4'te main_mode = 4 (AUTO), sub_mode = 5 (RTL)
-  void sendRtl() => _setPx4Mode(4, 5);
+  void sendRtl() => _setPx4Mode(_px4MainAuto, _px4SubRtl, label: 'RTL');
 
   /// Mission Start — PX4'te main_mode = 4 (AUTO), sub_mode = 4 (MISSION)
+  ///
+  /// QGC (PX4FirmwarePlugin::startMission) önce mod değişimini DOĞRULAR
+  /// (_setFlightModeAndValidate), yalnızca başarılıysa ARM eder
+  /// (_armVehicleAndValidate). Burada da ARM, SET_MODE'un COMMAND_ACK'i
+  /// kabul geldikten sonra [_handleAck] içinde gönderilir.
   void sendMissionStart() {
-    _setPx4Mode(4, 4);
-    // QGC Standartı: Önce MISSION moduna alınır, ardından ARM edilir.
-    Future.delayed(const Duration(milliseconds: 500), () {
-      sendArmDisarm(true);
-    });
+    if (!_ready()) return;
+    _armAfterModeAck = true;
+    _setPx4Mode(_px4MainAuto, _px4SubMission, label: 'GÖREV MODU');
   }
 
-  /// Loiter (askı) modu — PX4'te main_mode = 4 (AUTO), sub_mode = 3 (LOITER)
+  /// HOLD / PAUSE — aracı bulunduğu noktada durdurur.
+  ///
+  /// QGC (PX4FirmwarePlugin::pauseVehicle) bunu tek bir DO_REPOSITION ile
+  /// yapar: hız -1 (değiştirme), flag = CHANGE_MODE, yaw/enlem/boylam/irtifa
+  /// hepsi NaN — yani "neresi olduğunu sen bul, orada kal".
+  ///
+  /// Önceki uygulama AUTO_LOITER moduna geçip ardından aracın SON BİLİNEN
+  /// koordinatlarına REPOSITION gönderiyordu. O koordinatlar gecikmeli,
+  /// bayat ya da (systemId filtresi olmadığı için) başka bir düğüme ait
+  /// olabildiğinden araç bulunduğu yerde durmak yerine o hedefe — irtifa
+  /// dahil — gitmeye çalışabiliyordu.
   void sendHold() {
-    _setPx4Mode(4, 3);
-    // Drone Follow'da yaklaşma (approaching) safhasındaysa DO_REPOSITION ile ilerliyordur.
-    // Mod zaten LOITER olduğu için sadece mod değiştirmek onu durdurmaz, son hedefe gitmeye devam eder.
-    // Bu yüzden mevcut konumuna Reposition atarak olduğu yerde durmasını (fren yapmasını) sağlıyoruz.
-    if (hasGlobalPosition && droneLat != 0.0 && droneLon != 0.0) {
-      sendReposition(droneLat, droneLon, droneAltAmsl);
-    }
+    if (!_ready()) return;
+    _modeLabel = 'HOLD';
+    sendMessage(CommandLong(
+      targetSystem: droneSystemId!, targetComponent: droneComponentId!,
+      command: 192, confirmation: 0,
+      param1: -1.0,                        // Yer hızını değiştirme
+      param2: _repositionFlagsChangeMode,  // Guided moda geç
+      param3: 0.0,                         // Rezerve
+      param4: double.nan,                  // Yaw değiştirme
+      param5: double.nan,                  // Enlem değiştirme
+      param6: double.nan,                  // Boylam değiştirme
+      param7: double.nan,                  // İrtifa değiştirme
+    ));
   }
 
   /// Stabilize modu — PX4'te main_mode = 7 (STABILIZED)
-  void sendStabilize() => _setPx4Mode(7, 0);
+  void sendStabilize() => _setPx4Mode(7, 0, label: 'STABİLİZE');
 
   /// Follow modu — PX4'te main_mode = 4 (AUTO), sub_mode = 8 (FOLLOW_TARGET)
-  void sendFollowMode() => _setPx4Mode(4, 8);
+  void sendFollowMode() =>
+      _setPx4Mode(_px4MainAuto, _px4SubFollow, label: 'FOLLOW MODU');
 
   void sendVtolTransition({required bool toMulticopter}) {
     _sendCommand(3000, p1: toMulticopter ? 3.0 : 4.0);
   }
 
+  /// ORBIT — aracın mevcut konumu etrafında daire çizmesi.
+  ///
+  /// QGC (Vehicle::guidedModeOrbit) bunu COMMAND_INT + MAV_FRAME_GLOBAL ile
+  /// gönderir; enlem/boylam int32 (derece × 1e7), irtifa ise AMSL float'tır.
+  /// COMMAND_LONG'da param5/param6 float32 olduğu için hem hassasiyet kaybı
+  /// olur hem de frame alanı bulunmadığından irtifanın hangi referansa göre
+  /// yorumlanacağı araca kalır.
   void sendOrbit({double radius = 50.0}) {
     if (!_ready()) return;
-    sendMessage(CommandLong(
-      targetSystem: droneSystemId!, targetComponent: droneComponentId!,
-      command: 34, confirmation: 0,
-      param1: radius,     // Yarıçap (metre)
-      param2: double.nan, // PX4 otomatik seyir hızını kullanır
-      param3: 4.0,        // MAV_ORBIT_YAW_BEHAVIOUR_UNCHANGED
-      param4: double.nan, // Varsayılan tur sayısı
-      param5: droneLat != 0.0 ? droneLat : double.nan,
-      param6: droneLon != 0.0 ? droneLon : double.nan,
-      param7: droneAltAmsl != 0.0 ? droneAltAmsl : double.nan,
-    ));
+
+    // QGC: "Unable to go to location, vehicle position not known."
+    // Konum bilinmeden merkez/irtifa gönderilemez. NaN merkez göndermek
+    // yerine komutu hiç göndermiyoruz ki araç tanımsız bir hedefe gitmesin.
+    if (!hasGlobalPosition || droneLat == 0.0 || droneLon == 0.0) {
+      _reject('İHA konumu henüz alınmadı — orbit komutu gönderilmedi.');
+      return;
+    }
+
+    sendCommandInt(
+      command: 34,
+      frame: _mavFrameGlobal,
+      param1: radius,                       // Yarıçap (m), işaret = dönüş yönü
+      param2: double.nan,                   // Hız: aracın varsayılanı
+      param3: _orbitYawBehaviourUnchanged,  // Yaw davranışı: değiştirme
+      param4: double.nan,                   // Tur sayısı: aracın varsayılanı
+      lat: droneLat,
+      lon: droneLon,
+      alt: droneAltAmsl,                    // AMSL — MAV_FRAME_GLOBAL
+    );
   }
 
+  /// DO_REPOSITION — aracı belirtilen koordinata yönlendirir.
+  ///
+  /// QGC (PX4FirmwarePlugin::guidedModeGotoLocation) ile aynı parametreler:
+  /// hız -1 (değiştirme), flag = CHANGE_MODE, param3 = 0, yaw = NaN.
+  /// Konum COMMAND_INT içinde 1e7 ölçekli tam sayı olarak taşınır.
   void sendReposition(double lat, double lon, double alt) {
     if (!_ready()) return;
-    sendMessage(CommandLong(
-      targetSystem: droneSystemId!, targetComponent: droneComponentId!,
-      command: 192, confirmation: 0,
-      param1: -1,  param2: 1,
-      param3: 0,   param4: double.nan,
-      param5: lat, param6: lon, param7: alt,
-    ));
+    sendCommandInt(
+      command: 192,
+      frame: _mavFrameGlobal,
+      param1: -1.0,
+      param2: _repositionFlagsChangeMode,
+      param3: 0.0,
+      param4: double.nan,
+      lat: lat,
+      lon: lon,
+      alt: alt, // AMSL
+    );
   }
 
   void sendFollowTarget({
@@ -303,8 +446,17 @@ class MavlinkService {
       lon: (lon * 1e7).toInt(),
       alt: alt, // Doğrudan cihazın AMSL irtifası
       vel:         Float32List.fromList(vel),
+      // acc / attitudeQ / rates: hepsi "bilinmiyor" anlamında sıfır.
+      //
+      // Spec: acc "(0,0,0) for unknown", attitude_q "(0 0 0 0 for unknown)",
+      // rates "(0 0 0 for unknown)". QGC (FirmwarePlugin::sendGCSMotionReport)
+      // bu alanlara hiç dokunmaz, sıfır bırakır.
+      //
+      // attitudeQ önceden birim quaternion [1,0,0,0] gönderiliyordu. Birim
+      // quaternion "bilinmiyor" demek değildir — "yönelme 0°, tam kuzey"
+      // demektir; yani her pakette araca hedefin kuzeye baktığı bildiriliyordu.
       acc:         Float32List(3),
-      attitudeQ:   Float32List.fromList([1.0, 0.0, 0.0, 0.0]),
+      attitudeQ:   Float32List(4),
       rates:       Float32List(3),
       positionCov: Float32List.fromList(posCov),
       customState: 0,
@@ -323,10 +475,46 @@ class MavlinkService {
     ));
   }
 
+  /// COMMAND_INT gönderir.
+  ///
+  /// Konum taşıyan komutlarda (DO_ORBIT, DO_REPOSITION) QGC'nin tercih ettiği
+  /// yol budur: enlem/boylam int32 olarak 1e7 ölçeğinde taşınır, böylece
+  /// COMMAND_LONG'un float32 hassasiyet kaybı yaşanmaz; [frame] alanı da
+  /// irtifanın hangi referansa göre yorumlanacağını belirsizlikten kurtarır.
+  void sendCommandInt({
+    required int command,
+    required int frame,
+    required double param1,
+    required double param2,
+    required double param3,
+    required double param4,
+    required double lat,
+    required double lon,
+    required double alt,
+  }) {
+    if (!_ready()) return;
+    sendMessage(CommandInt(
+      targetSystem: droneSystemId!, targetComponent: droneComponentId!,
+      command: command,
+      frame: frame,
+      current: 0,
+      autocontinue: 0,
+      param1: param1, param2: param2, param3: param3, param4: param4,
+      x: (lat * 1e7).round(),
+      y: (lon * 1e7).round(),
+      z: alt,
+    ));
+  }
+
   /// SET_MODE (CMD 176) PX4 için: param1=1 (MAV_MODE_FLAG_CUSTOM_MODE_ENABLED)
   /// param2=mainMode, param3=subMode
-  void _setPx4Mode(int mainMode, int subMode) {
+  ///
+  /// [label] ACK geldiğinde UI'da gösterilir: PX4'te LAND/RTL/HOLD gibi
+  /// eylemler mod değişimiyle yapıldığı için kullanıcıya "SET_MODE" yerine
+  /// bastığı butonun adı gösterilir.
+  void _setPx4Mode(int mainMode, int subMode, {String label = 'MOD DEĞİŞİMİ'}) {
     if (!_ready()) return;
+    _modeLabel = label;
     sendMessage(CommandLong(
       targetSystem: droneSystemId!, targetComponent: droneComponentId!,
       command: 176, confirmation: 0,
@@ -340,9 +528,15 @@ class MavlinkService {
     _udp.send(frame.serialize(), _host, _port);
     _sequence = (_sequence + 1) & 0xFF;
 
-    // Timeout takibi
-    if (msg is CommandLong && _ownCommands.contains(msg.command)) {
-      final cmd = msg.command;
+    // Timeout takibi — ORBIT ve REPOSITION artik COMMAND_INT ile gittigi icin
+    // her iki mesaj tipi de izlenir; aksi halde bu komutlar ACK gelmezse
+    // "yanit bekleniyor" kilidini kalici birakirdi.
+    final int? trackedCmd = msg is CommandLong
+        ? msg.command
+        : (msg is CommandInt ? msg.command : null);
+
+    if (trackedCmd != null && _ownCommands.contains(trackedCmd)) {
+      final cmd = trackedCmd;
       _pendingCommands[cmd]?.cancel();
       _pendingCommands[cmd] = Timer(const Duration(seconds: 5), () {
         _pendingCommands.remove(cmd);

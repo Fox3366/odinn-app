@@ -132,17 +132,33 @@ class _MainScreenBodyState extends State<_MainScreenBody> with TickerProviderSta
     cubit.sendRtl();
   }
 
-  Future<void> _onMissionStart() async {
+  Future<void> _onMissionStart(MainState state) async {
     final cubit = context.read<MainCubit>();
     if (!cubit.requireConnection()) return;
+
     final confirmed = await ConfirmDialog.show(
       context,
       title:       'GÖREV BAŞLAT',
-      description: 'Yüklenmiş görev planı başlatılacak.\nDrone otonom olarak waypoint\'leri takip edecek.',
+      description: 'Yüklenmiş görev planı başlatılacak.\n\n'
+                   'DİKKAT: Araç MOTORLARI ÇALIŞTIRILACAK (ARM) ve otonom '
+                   'olarak waypoint\'leri takip edecek. Pervanelerin çevresini '
+                   'boşaltın.',
       icon:        Icons.route,
-      accentColor: AppColors.cyan,
+      accentColor: AppColors.red,
     );
     if (!confirmed || !mounted) return;
+
+    // Görev başlatma ARM içerdiği için diğer ARM yolları gibi uçuş öncesi
+    // kontrol listesinden geçer.
+    if (!state.droneTelemetry.isArmed) {
+      final ok = await PreflightChecklistDialog.show(
+        context,
+        telemetry: state.droneTelemetry,
+        isConnected: state.isConnected,
+      );
+      if (!ok || !mounted) return;
+    }
+
     cubit.sendMissionStart();
   }
 
@@ -301,7 +317,7 @@ class _MainScreenBodyState extends State<_MainScreenBody> with TickerProviderSta
               onArmDisarm:    () => _onArmDisarm(state),
               onTakeoff:      () => _onTakeoff(state),
               onRtl:          _onRtl,
-              onMissionStart: _onMissionStart,
+              onMissionStart: () => _onMissionStart(state),
               onLand:         cubit.sendLand,
               onHold:         cubit.sendHold,
               onStabilize:    cubit.sendStabilize,

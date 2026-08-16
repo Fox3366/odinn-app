@@ -13,6 +13,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <!-- Android 13 (API 33) ve sonrasinda bildirimler calisma zamani izni
+         gerektirir. Bu izin olmadan geolocator'un on plan (foreground) servis
+         bildirimi kullaniciya gosterilmez; kullanici Follow Me sirasinda
+         konumunun gonderildigini goremez ve servisi fark edip yonetemez. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:label="ODIN"
