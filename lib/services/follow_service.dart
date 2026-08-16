@@ -416,17 +416,15 @@ class FollowService {
     // dokümantasyonu da 3D takip (değer 2) için "GPS irtifa sapması bunu
     // genelde kullanışsız kılar" uyarısını yapar.
     //
-    // Alana ne yazıyoruz: protokol burada HEDEFİN irtifasını ister, o yüzden
-    // telefonunki güvenilirse onu gönderiyoruz. Güvenilir değilse aracın kendi
-    // irtifasını gönderiyoruz — FLW_TGT_ALT_M yanlışlıkla 2 yapılmış olsa bile
-    // araç hatalı bir irtifaya inmek yerine bulunduğu yükseklikte kalır.
-    final double targetAlt =
-        _hasTrustworthyGcsAlt ? _gcsAlt : _mavlink.droneAltAmsl;
-
+    // Alana ne yazıyoruz: HER ZAMAN aracın kendi AMSL irtifası. Telefonun GPS
+    // irtifası bu pakete hiç girmez — böylece hatalı bir dikey okuma aracın
+    // irtifasını hiçbir koşulda etkileyemez. Bu, protokolün "hedefin irtifası"
+    // tanımından bilinçli bir sapmadır ve FLW_TGT_ALT_M = 0 iken alan zaten
+    // kullanılmadığı için pratikte bir etkisi yoktur.
     _mavlink.sendFollowTarget(
       lat: _gcsLat,
       lon: _gcsLon,
-      alt: targetAlt,
+      alt: _mavlink.droneAltAmsl,
       vel: [vx, vy, 0.0],
       // FOLLOW_TARGET.position_cov spec'te "eph epv" olarak tanımlıdır ve
       // QGC yalnızca [0] = eph ile [2] = epv doldurur; [1] kullanılmaz.
